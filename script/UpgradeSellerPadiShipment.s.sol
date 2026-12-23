@@ -43,8 +43,8 @@ contract UpgradeSellerPadiShipmentScript is Script {
         SellerPadiShipment newImplementation = new SellerPadiShipment();
         console2.log("New SellerPadiShipment Implementation deployed at:", address(newImplementation));
 
-        // 2. Upgrade the Proxy contract to point to the new implementation
-        proxy.upgradeToAndCall(address(newImplementation), "");
+        // 2. Upgrade the Proxy contract to point to the new implementation and initialize V2 mixins
+        proxy.upgradeToAndCall(address(newImplementation), abi.encodeCall(SellerPadiShipment.initializeV2, ()));
 
         vm.stopBroadcast();
 

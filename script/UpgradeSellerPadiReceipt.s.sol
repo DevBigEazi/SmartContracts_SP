@@ -43,8 +43,8 @@ contract UpgradeSellerPadiReceiptScript is Script {
         SellerPadiReceipt newImplementation = new SellerPadiReceipt();
         console2.log("New SellerPadiReceipt Implementation deployed at:", address(newImplementation));
 
-        // 2. Upgrade the Proxy contract to point to the new implementation
-        proxy.upgradeToAndCall(address(newImplementation), "");
+        // 2. Upgrade the Proxy contract to point to the new implementation and initialize V2 mixins
+        proxy.upgradeToAndCall(address(newImplementation), abi.encodeCall(SellerPadiReceipt.initializeV2, ()));
 
         vm.stopBroadcast();
 
