@@ -3,17 +3,38 @@ pragma solidity ^0.8.20;
 
 import {Initializable} from "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol";
 import {UUPSUpgradeable} from "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
-import {OwnableUpgradeable} from "@openzeppelin/contracts-upgradeable/access/OwnableUpgradeable.sol";
+import {Ownable2StepUpgradeable} from "@openzeppelin/contracts-upgradeable/access/Ownable2StepUpgradeable.sol";
+import {EIP712Upgradeable} from "@openzeppelin/contracts-upgradeable/utils/cryptography/EIP712Upgradeable.sol";
+import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/PausableUpgradeable.sol";
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
-import {MessageHashUtils} from "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
 import {MerkleProof} from "@openzeppelin/contracts/utils/cryptography/MerkleProof.sol";
 
 /**
  * @title SellerPadiReceipt
  * @notice A decentralized UUPS-upgradeable digital receipt and sales proof registry on Electroneum Smart Chain.
- * @dev Anchors individual cryptographic receipt hashes and batched Merkle roots using gasless backend witness signatures.
+ * @dev V2 adds EIP-712 domain-separated witness signatures, batch hashes commitment, domain-tagged double-hashed
+ *      Merkle leaf verification, Ownable2StepUpgradeable (renounceOwnership disabled), and PausableUpgradeable.
+ *      All new base contracts use ERC-7201 namespaced storage so linear slots 0..52 remain unchanged from V1.
  */
-contract SellerPadiReceipt is Initializable, UUPSUpgradeable, OwnableUpgradeable {
+contract SellerPadiReceipt is
+    Initializable,
+    UUPSUpgradeable,
+    Ownable2StepUpgradeable,
+    EIP712Upgradeable,
+    PausableUpgradeable
+{
+    // --- Constants (not stored in contract slots) ---
+    bytes32 public constant REGISTER_RECEIPT_TYPEHASH = keccak256(
+        "RegisterReceipt(address merchant,bytes32 receiptHash,bytes32 parentReceiptHash,uint256 nonce,uint256 deadline)"
+    );
+    bytes32 public constant ANCHOR_RECEIPT_BATCH_TYPEHASH = keccak256(
+        "AnchorReceiptBatch(address relayer,bytes32 merkleRoot,bytes32 hashesHash,uint256 recordCount,uint256 nonce,uint256 deadline)"
+    );
+    bytes32 public constant VOID_RECEIPT_TYPEHASH =
+        keccak256("VoidReceipt(address caller,bytes32 receiptHash,bytes32 reasonHash,uint256 nonce,uint256 deadline)");
+    bytes32 public constant RECEIPT_LEAF_DOMAIN = keccak256("SELLERPADI_RECEIPT_V2");
+    bytes32 public constant VOID_LEAF_DOMAIN = keccak256("SELLERPADI_VOID_V2");
+
     // --- Enums ---
     enum Status {
         Issued,
@@ -21,7 +42,7 @@ contract SellerPadiReceipt is Initializable, UUPSUpgradeable, OwnableUpgradeable
     }
 
     // --- Structs ---
-    // Gas-optimized struct layout
+    // Gas-optimized struct layout (unchanged from V1)
     struct ReceiptRecord {
         bytes32 receiptHash; // keccak256 hash of canonical receipt JSON
         bytes32 parentReceiptHash; // Reference to voided receipt if corrected, else bytes32(0)
@@ -38,7 +59,7 @@ contract SellerPadiReceipt is Initializable, UUPSUpgradeable, OwnableUpgradeable
         uint40 anchoredAt; // Block timestamp when the batch was anchored
     }
 
-    // --- State Variables ---
+    // --- State Variables (linear slots 0..3 identical to V1) ---
     address public backendSigner;
     mapping(bytes32 => ReceiptRecord) private _receipts;
     mapping(address => uint256) public userNonces;
@@ -66,9 +87,12 @@ contract SellerPadiReceipt is Initializable, UUPSUpgradeable, OwnableUpgradeable
     error InvalidRecordCount();
     error InvalidParentReceipt(bytes32 parentReceiptHash);
     error InvalidBackendSigner();
+    error InvalidVoidReason();
     error SignatureExpired();
     error InvalidSignature();
     error UnauthorizedMerchant();
+    error OwnershipRenunciationDisabled();
+    error UnexpectedEthValue();
 
     /// @custom:oz-upgrades-unsafe-allow constructor
     constructor() {
@@ -76,28 +100,74 @@ contract SellerPadiReceipt is Initializable, UUPSUpgradeable, OwnableUpgradeable
     }
 
     /**
-     * @notice Initializes the UUPS upgradeable contract.
+     * @notice Initializes the UUPS upgradeable contract (fresh V2 deployments).
      * @param _backendSigner The address of the off-chain witness signing key.
      */
     function initialize(address _backendSigner) public initializer {
         __Ownable_init(msg.sender);
+        __Ownable2Step_init();
+        __UUPSUpgradeable_init();
+        __EIP712_init("SellerPadiReceipt", "2");
+        __Pausable_init();
+
         if (_backendSigner == address(0)) {
             revert InvalidBackendSigner();
         }
         backendSigner = _backendSigner;
+        emit BackendSignerChanged(address(0), _backendSigner);
+    }
+
+    /**
+     * @notice Initializes V2 ERC-7201 mixins when upgrading an existing V1 proxy.
+     */
+    function initializeV2() external reinitializer(2) onlyOwner {
+        __Ownable2Step_init();
+        __EIP712_init("SellerPadiReceipt", "2");
+        __Pausable_init();
+    }
+
+    // --- Governance & Emergency Controls ---
+
+    /**
+     * @notice Disabled to prevent accidental permanent loss of upgrade and signer governance.
+     */
+    function renounceOwnership() public pure override {
+        revert OwnershipRenunciationDisabled();
+    }
+
+    /**
+     * @notice Pauses state-changing receipt operations in an emergency.
+     */
+    function pause() external onlyOwner {
+        _pause();
+    }
+
+    /**
+     * @notice Resumes state-changing receipt operations.
+     */
+    function unpause() external onlyOwner {
+        _unpause();
+    }
+
+    /**
+     * @notice Returns the active EIP-712 domain separator.
+     */
+    function domainSeparator() external view returns (bytes32) {
+        return _domainSeparatorV4();
     }
 
     // --- External Functions ---
 
     /**
-     * @notice Registers a new finalized receipt with backend witness signature validation.
+     * @notice Registers a new finalized receipt with EIP-712 backend witness signature validation.
      * @param receiptHash The keccak256 hash of the canonical receipt payload.
-     * @param parentReceiptHash Optional hash of a previous voided receipt being corrected (or bytes32(0)).
+     * @param parentReceiptHash Optional hash of a previous voided receipt owned by caller (or bytes32(0)).
      * @param deadline The signature expiration timestamp.
-     * @param signature The cryptographic witness signature from the backend signer.
+     * @param signature The EIP-712 witness signature from the backend signer.
      */
     function registerReceipt(bytes32 receiptHash, bytes32 parentReceiptHash, uint256 deadline, bytes calldata signature)
         external
+        whenNotPaused
     {
         if (block.timestamp > deadline) revert SignatureExpired();
         if (receiptHash == bytes32(0)) revert InvalidReceiptHash();
@@ -105,21 +175,23 @@ contract SellerPadiReceipt is Initializable, UUPSUpgradeable, OwnableUpgradeable
             revert ReceiptAlreadyExists(receiptHash);
         }
 
-        // If referencing a parent receipt, verify the parent exists and was voided
+        // If referencing a parent receipt, verify it exists, was voided, and belongs to msg.sender
         if (parentReceiptHash != bytes32(0)) {
             ReceiptRecord storage parent = _receipts[parentReceiptHash];
             if (parent.receiptHash == bytes32(0) || parent.status != Status.Voided) {
                 revert InvalidParentReceipt(parentReceiptHash);
             }
+            if (parent.merchant != msg.sender) {
+                revert UnauthorizedMerchant();
+            }
         }
 
         address merchant = msg.sender;
         uint256 nonce = userNonces[merchant];
-        bytes32 messageHash = keccak256(
-            abi.encodePacked(merchant, receiptHash, parentReceiptHash, nonce, deadline, block.chainid, address(this))
-        );
-        bytes32 ethSignedMessageHash = MessageHashUtils.toEthSignedMessageHash(messageHash);
-        if (ECDSA.recover(ethSignedMessageHash, signature) != backendSigner) {
+        bytes32 structHash =
+            keccak256(abi.encode(REGISTER_RECEIPT_TYPEHASH, merchant, receiptHash, parentReceiptHash, nonce, deadline));
+        bytes32 digest = _hashTypedDataV4(structHash);
+        if (ECDSA.recover(digest, signature) != backendSigner) {
             revert InvalidSignature();
         }
 
@@ -139,59 +211,75 @@ contract SellerPadiReceipt is Initializable, UUPSUpgradeable, OwnableUpgradeable
     }
 
     /**
-     * @notice Universal point-of-sale Merkle batch anchor with transparent calldata hashes.
-     * @dev Anchors any POS Merkle tree (receipt creations, voids, or mixed) in a single transaction.
-     * @param merkleRoot The keccak256 root of the Merkle tree formed by batched receipt and void leaves.
-     * @param hashes Array of included receipt and void leaf hashes (visible on block explorers).
+     * @notice Universal point-of-sale Merkle batch anchor with signed calldata hashes commitment.
+     * @dev Binds keccak256(abi.encodePacked(hashes)) into the EIP-712 witness digest to prevent log spoofing.
+     * @param merkleRoot The keccak256 root of the Merkle tree formed by domain-tagged receipt and void leaves.
+     * @param hashes Array of included domain-tagged leaf hashes (visible on block explorers).
      * @param deadline The signature expiration timestamp.
-     * @param signature The cryptographic witness signature from the backend signer.
+     * @param signature The EIP-712 witness signature from the backend signer.
      */
     function anchorReceiptBatch(
         bytes32 merkleRoot,
         bytes32[] calldata hashes,
         uint256 deadline,
         bytes calldata signature
-    ) external {
+    ) external whenNotPaused {
         if (block.timestamp > deadline) revert SignatureExpired();
         if (merkleRoot == bytes32(0)) revert InvalidMerkleRoot();
-        uint32 recordCount = uint32(hashes.length);
-        if (recordCount == 0) revert InvalidRecordCount();
-        if (recordCount > 200) revert BatchLimitExceeded(recordCount, 200);
+        if (hashes.length == 0) revert InvalidRecordCount();
+        if (hashes.length > 200) revert BatchLimitExceeded(hashes.length, 200);
         if (_batches[merkleRoot].merkleRoot != bytes32(0)) {
             revert BatchAlreadyExists(merkleRoot);
         }
 
-        address relayer = msg.sender;
-        uint256 nonce = userNonces[relayer];
-
-        bytes32 messageHash = keccak256(
-            abi.encodePacked(relayer, merkleRoot, uint256(recordCount), nonce, deadline, block.chainid, address(this))
-        );
-        bytes32 ethSignedMessageHash = MessageHashUtils.toEthSignedMessageHash(messageHash);
-        if (ECDSA.recover(ethSignedMessageHash, signature) != backendSigner) {
+        uint256 nonce = userNonces[msg.sender];
+        if (
+            ECDSA.recover(
+                _hashTypedDataV4(
+                    keccak256(
+                        abi.encode(
+                            ANCHOR_RECEIPT_BATCH_TYPEHASH,
+                            msg.sender,
+                            merkleRoot,
+                            keccak256(abi.encodePacked(hashes)),
+                            hashes.length,
+                            nonce,
+                            deadline
+                        )
+                    )
+                ),
+                signature
+            ) != backendSigner
+        ) {
             revert InvalidSignature();
         }
 
-        userNonces[relayer] = nonce + 1;
+        userNonces[msg.sender] = nonce + 1;
         uint40 timestamp = uint40(block.timestamp);
 
-        _batches[merkleRoot] =
-            BatchRecord({merkleRoot: merkleRoot, relayer: relayer, recordCount: recordCount, anchoredAt: timestamp});
+        _batches[merkleRoot] = BatchRecord({
+            merkleRoot: merkleRoot,
+            relayer: msg.sender,
+            recordCount: uint32(hashes.length),
+            anchoredAt: timestamp
+        });
 
-        emit ReceiptBatchAnchored(merkleRoot, relayer, hashes, timestamp);
+        emit ReceiptBatchAnchored(merkleRoot, msg.sender, hashes, timestamp);
     }
 
     /**
-     * @notice Voids an issued receipt with backend witness signature validation.
+     * @notice Voids an issued receipt with EIP-712 backend witness signature validation.
      * @param receiptHash The keccak256 hash of the receipt to void.
-     * @param reason The audit reason for voiding the receipt.
+     * @param reason The audit reason for voiding the receipt (min 5 bytes).
      * @param deadline The signature expiration timestamp.
-     * @param signature The cryptographic witness signature from the backend signer.
+     * @param signature The EIP-712 witness signature from the backend signer.
      */
     function voidReceipt(bytes32 receiptHash, string calldata reason, uint256 deadline, bytes calldata signature)
         external
+        whenNotPaused
     {
         if (block.timestamp > deadline) revert SignatureExpired();
+        if (bytes(reason).length < 5) revert InvalidVoidReason();
 
         ReceiptRecord storage receipt = _receipts[receiptHash];
         if (receipt.receiptHash == bytes32(0)) {
@@ -207,13 +295,10 @@ contract SellerPadiReceipt is Initializable, UUPSUpgradeable, OwnableUpgradeable
         }
 
         uint256 nonce = userNonces[caller];
-        bytes32 messageHash = keccak256(
-            abi.encodePacked(
-                caller, receiptHash, keccak256(bytes(reason)), nonce, deadline, block.chainid, address(this)
-            )
-        );
-        bytes32 ethSignedMessageHash = MessageHashUtils.toEthSignedMessageHash(messageHash);
-        if (ECDSA.recover(ethSignedMessageHash, signature) != backendSigner) {
+        bytes32 structHash =
+            keccak256(abi.encode(VOID_RECEIPT_TYPEHASH, caller, receiptHash, keccak256(bytes(reason)), nonce, deadline));
+        bytes32 digest = _hashTypedDataV4(structHash);
+        if (ECDSA.recover(digest, signature) != backendSigner) {
             revert InvalidSignature();
         }
 
@@ -266,57 +351,68 @@ contract SellerPadiReceipt is Initializable, UUPSUpgradeable, OwnableUpgradeable
     }
 
     /**
-     * @notice Verifies whether a specific receipt leaf hash is cryptographically included in an anchored batch.
-     * @param receiptHash The leaf hash of the receipt.
-     * @param proof Array of sibling branch hashes leading up to the Merkle root.
-     * @param merkleRoot The anchored batch Merkle root.
-     * @return True if the cryptographic inclusion proof is valid.
+     * @notice Computes the domain-tagged double-hashed leaf for a receipt issuance record.
+     */
+    function computeReceiptLeaf(bytes32 receiptHash) public pure returns (bytes32) {
+        return keccak256(bytes.concat(keccak256(abi.encode(RECEIPT_LEAF_DOMAIN, receiptHash))));
+    }
+
+    /**
+     * @notice Computes the domain-tagged double-hashed leaf for a receipt void record.
+     */
+    function computeVoidLeaf(bytes32 voidPayloadHash) public pure returns (bytes32) {
+        return keccak256(bytes.concat(keccak256(abi.encode(VOID_LEAF_DOMAIN, voidPayloadHash))));
+    }
+
+    /**
+     * @notice Verifies whether a receipt issuance leaf is cryptographically included in an anchored batch.
+     * @dev Double-hashes with RECEIPT_LEAF_DOMAIN and rejects empty proofs on multi-leaf batches.
      */
     function verifyReceiptProof(bytes32 receiptHash, bytes32[] calldata proof, bytes32 merkleRoot)
         external
         view
         returns (bool)
     {
-        if (_batches[merkleRoot].merkleRoot == bytes32(0)) {
+        BatchRecord storage batch = _batches[merkleRoot];
+        if (batch.merkleRoot == bytes32(0) || (proof.length == 0 && batch.recordCount > 1)) {
             return false;
         }
-        return MerkleProof.verify(proof, merkleRoot, receiptHash);
+        return MerkleProof.verify(proof, merkleRoot, computeReceiptLeaf(receiptHash));
     }
 
     /**
-     * @notice Verifies whether a specific void leaf hash is cryptographically included in an anchored void batch.
-     * @param voidLeaf The leaf hash of the voided receipt (keccak256(receiptHash, keccak256(reason), voidedAt)).
-     * @param proof Array of sibling branch hashes leading up to the Merkle root.
-     * @param merkleRoot The anchored batch Merkle root.
-     * @return True if the cryptographic inclusion proof is valid.
+     * @notice Verifies whether a receipt void payload hash is cryptographically included in an anchored batch.
+     * @dev Double-hashes with VOID_LEAF_DOMAIN and rejects empty proofs on multi-leaf batches.
      */
-    function verifyVoidProof(bytes32 voidLeaf, bytes32[] calldata proof, bytes32 merkleRoot)
+    function verifyVoidProof(bytes32 voidPayloadHash, bytes32[] calldata proof, bytes32 merkleRoot)
         external
         view
         returns (bool)
     {
-        if (_batches[merkleRoot].merkleRoot == bytes32(0)) {
+        BatchRecord storage batch = _batches[merkleRoot];
+        if (batch.merkleRoot == bytes32(0) || (proof.length == 0 && batch.recordCount > 1)) {
             return false;
         }
-        return MerkleProof.verify(proof, merkleRoot, voidLeaf);
+        return MerkleProof.verify(proof, merkleRoot, computeVoidLeaf(voidPayloadHash));
     }
 
     /**
-     * @notice Verifies whether any leaf hash is cryptographically included in an anchored batch.
-     * @param leaf The leaf hash (receipt creation or void).
-     * @param proof Array of sibling branch hashes leading up to the Merkle root.
-     * @param merkleRoot The anchored batch Merkle root.
-     * @return True if the cryptographic inclusion proof is valid.
+     * @notice Verifies whether a precomputed domain-tagged leaf hash is included in an anchored batch.
+     * @dev Rejects empty proofs on multi-leaf batches to prevent root-as-leaf spoofing.
      */
     function verifyProof(bytes32 leaf, bytes32[] calldata proof, bytes32 merkleRoot) external view returns (bool) {
-        if (_batches[merkleRoot].merkleRoot == bytes32(0)) {
+        BatchRecord storage batch = _batches[merkleRoot];
+        if (batch.merkleRoot == bytes32(0) || (proof.length == 0 && batch.recordCount > 1)) {
             return false;
         }
         return MerkleProof.verify(proof, merkleRoot, leaf);
     }
 
     // --- UUPS Upgrade Authorization ---
-    function _authorizeUpgrade(address newImplementation) internal override onlyOwner {}
+    function _authorizeUpgrade(address newImplementation) internal override onlyOwner {
+        if (msg.value != 0) revert UnexpectedEthValue();
+        newImplementation;
+    }
 
     // --- Storage Gap for Future Upgrades (50 - 1 used by _batches) ---
     uint256[49] private __gap;
